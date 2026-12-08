@@ -33,8 +33,6 @@ namespace AntigravityQuotaApp
     internal sealed class UiPrefs
     {
         public double fontScale = 1.00;
-        public bool autoSwitch = true;
-        public int thresholdPct = 5;
     }
 
     internal sealed class OAuthClientConfig
@@ -70,7 +68,6 @@ namespace AntigravityQuotaApp
     {
         public string DirName;
         public string Email;
-        public bool IsActive;
         public Dictionary<string, object> Snapshot;
         public double CachedAtEpochMs;
         public double CacheAgeSec;
@@ -97,7 +94,6 @@ namespace AntigravityQuotaApp
     {
         public string DirName;
         public string RawEmail;
-        public bool IsActive;
         public string Main5h;
         public string Sub5h;
         public double Bar5h;
@@ -112,7 +108,6 @@ namespace AntigravityQuotaApp
         public int StatusRank; // 0 = usable, 1 = exhausted (0%), 2 = error/uncached
         public int IsWeeklyBottleneck;
         public int ResetBucket;
-        public int ActiveRank;
         public double CacheAgeSec;
         public bool NeedsResetRefresh;
         public bool HasRecentError;
@@ -129,7 +124,7 @@ namespace AntigravityQuotaApp
         public static bool IsSafeAccountIdentifier(string id)
         {
             if (string.IsNullOrWhiteSpace(id)) return false;
-            if (id.IndexOf("..", StringComparison.Ordinal) >= 0) return false;
+            if (id.EndsWith(".", StringComparison.Ordinal) || id.IndexOf("..", StringComparison.Ordinal) >= 0) return false;
             if (id.IndexOf('/') >= 0 || id.IndexOf('\\') >= 0) return false;
             return SafeAccountIdRegex.IsMatch(id);
         }
@@ -269,20 +264,16 @@ namespace AntigravityQuotaApp
         private readonly object _sync = new object();
         private readonly Dictionary<string, CachedFileKey> _memCache = new Dictionary<string, CachedFileKey>(StringComparer.OrdinalIgnoreCase);
 
-        private DateTime _cfgLastWriteUtc = DateTime.MinValue;
-        private long _cfgLength = -1;
-        private string _cachedActiveEmail;
-
         public AccountStore(string configRootOverride)
         {
             if (!string.IsNullOrWhiteSpace(configRootOverride))
             {
-                _configRoot = configRootOverride;
+                _configRoot = Path.GetFullPath(configRootOverride);
             }
             else
             {
                 string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-                _configRoot = Path.Combine(appData, "antigravity-usage");
+                _configRoot = Path.GetFullPath(Path.Combine(appData, "antigravity-usage"));
             }
         }
 
@@ -294,93 +285,52 @@ namespace AntigravityQuotaApp
             return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
         }
 
-        public string GetActiveEmail()
+        private static bool IsRegularDirectory(string path)
         {
-            lock (_sync)
-            {
-                try
-                {
-                    string path = GlobalConfigPath;
-                    if (!File.Exists(path))
-                    {
-                        _cfgLastWriteUtc = DateTime.MinValue;
-                        _cfgLength = -1;
-                        _cachedActiveEmail = null;
-                        return null;
-                    }
-                    FileInfo fi = new FileInfo(path);
-                    if (fi.LastWriteTimeUtc == _cfgLastWriteUtc && fi.Length == _cfgLength)
-                    {
-                        return _cachedActiveEmail;
-                    }
-
-                    JavaScriptSerializer ser = CreateSerializer();
-                    Dictionary<string, object> dict = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
-                    string active = null;
-                    if (dict != null && dict.ContainsKey("activeAccount") && dict["activeAccount"] != null)
-                    {
-                        string val = dict["activeAccount"].ToString().Trim();
-                        if (SecurityUtil.IsSafeAccountIdentifier(val)) active = val;
-                    }
-                    _cfgLastWriteUtc = fi.LastWriteTimeUtc;
-                    _cfgLength = fi.Length;
-                    _cachedActiveEmail = active;
-                    return active;
-                }
-                catch
-                {
-                    return _cachedActiveEmail;
-                }
-            }
+            return Directory.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0;
         }
 
-        public bool SwitchActiveAccountAtomic(string targetEmail)
+        private static bool ContainsReparsePoint(string path)
         {
-            if (!SecurityUtil.IsSafeAccountIdentifier(targetEmail)) return false;
+            FileAttributes attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) != 0) return true;
+            if ((attrs & FileAttributes.Directory) == 0) return false;
+            foreach (string entry in Directory.EnumerateFileSystemEntries(path))
+            {
+                if (ContainsReparsePoint(entry)) return true;
+            }
+            return false;
+        }
+
+        public bool DeleteAccount(string emailOrDir)
+        {
+            if (!SecurityUtil.IsSafeAccountIdentifier(emailOrDir)) return false;
             lock (_sync)
             {
                 try
                 {
-                    string accDir = ResolveAccountDirPath(targetEmail);
-                    if (accDir == null || !File.Exists(Path.Combine(accDir, "tokens.json")))
+                    string root = Path.GetFullPath(AccountsRoot);
+                    if (!IsRegularDirectory(root)) return false;
+
+                    string dir = ResolveAccountDirPathUnlocked(emailOrDir);
+                    if (dir == null || !Directory.Exists(dir)) return false;
+
+                    string fullDir = Path.GetFullPath(dir);
+                    if (!string.Equals(Path.GetDirectoryName(fullDir), root, StringComparison.OrdinalIgnoreCase)) return false;
+                    if (ContainsReparsePoint(fullDir)) return false;
+
+                    string leaf = Path.GetFileName(fullDir);
+                    JavaScriptSerializer ser = CreateSerializer();
+                    string canonical = ResolveCanonicalEmailUnlocked(fullDir, null, null, ref ser);
+                    if (!string.Equals(emailOrDir, leaf, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(canonical, emailOrDir, StringComparison.OrdinalIgnoreCase))
                     {
                         return false;
                     }
 
-                    string path = GlobalConfigPath;
-                    JavaScriptSerializer ser = CreateSerializer();
-                    string canonical = ResolveCanonicalEmailUnlocked(accDir, null, targetEmail, ref ser);
-
-                    Dictionary<string, object> cfg = null;
-                    if (File.Exists(path))
-                    {
-                        try { cfg = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8)); }
-                        catch { cfg = null; }
-                    }
-                    if (cfg == null)
-                    {
-                        cfg = new Dictionary<string, object>();
-                        cfg["version"] = "2.0";
-                        cfg["preferences"] = new Dictionary<string, object> { { "cacheTTL", 300 } };
-                    }
-                    cfg["activeAccount"] = canonical;
-                    SecurityUtil.WriteTextAtomic(path, ser.Serialize(cfg), false);
-
-                    FileInfo fi = new FileInfo(path);
-                    _cfgLastWriteUtc = fi.LastWriteTimeUtc;
-                    _cfgLength = fi.Length;
-                    _cachedActiveEmail = canonical;
-
-                    string metaPath = Path.Combine(accDir, "metadata.json");
-                    Dictionary<string, object> meta = null;
-                    if (File.Exists(metaPath))
-                    {
-                        try { meta = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(metaPath, Encoding.UTF8)); }
-                        catch { meta = null; }
-                    }
-                    if (meta == null) meta = new Dictionary<string, object> { { "email", canonical }, { "addedAt", DateTime.UtcNow.ToString("o") } };
-                    meta["lastUsed"] = DateTime.UtcNow.ToString("o");
-                    try { SecurityUtil.WriteTextAtomic(metaPath, ser.Serialize(meta), true); } catch { }
+                    ClearMatchingLegacyActiveAccountUnlocked(fullDir, leaf, canonical, emailOrDir, ser);
+                    Directory.Delete(fullDir, true);
+                    _memCache.Remove(fullDir);
                     return true;
                 }
                 catch
@@ -390,17 +340,66 @@ namespace AntigravityQuotaApp
             }
         }
 
+        private void ClearMatchingLegacyActiveAccountUnlocked(string fullDir, string leaf, string canonical, string emailOrDir, JavaScriptSerializer ser)
+        {
+            string path = GlobalConfigPath;
+            if (!File.Exists(path)) return;
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return;
+
+            Dictionary<string, object> cfg = null;
+            try { cfg = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8)); }
+            catch { cfg = null; }
+            if (cfg == null || !cfg.ContainsKey("activeAccount") || cfg["activeAccount"] == null) return;
+
+            string active = cfg["activeAccount"].ToString().Trim();
+            if (string.IsNullOrEmpty(active)) return;
+
+            bool matches = string.Equals(active, canonical, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(active, emailOrDir, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(active, leaf, StringComparison.OrdinalIgnoreCase);
+
+            if (!matches && SecurityUtil.IsSafeAccountIdentifier(active))
+            {
+                string activeDir = ResolveAccountDirPathUnlocked(active);
+                if (activeDir != null && string.Equals(Path.GetFullPath(activeDir), fullDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    matches = true;
+                }
+            }
+
+            if (matches)
+            {
+                cfg.Remove("activeAccount");
+                SecurityUtil.WriteTextAtomic(path, ser.Serialize(cfg), false);
+            }
+        }
+
         public string ResolveAccountDirPath(string emailOrDir)
         {
+            lock (_sync)
+            {
+                return ResolveAccountDirPathUnlocked(emailOrDir);
+            }
+        }
+
+        private string ResolveAccountDirPathUnlocked(string emailOrDir)
+        {
             if (!SecurityUtil.IsSafeAccountIdentifier(emailOrDir)) return null;
-            string root = AccountsRoot;
-            if (!Directory.Exists(root)) return null;
+            string root = Path.GetFullPath(AccountsRoot);
+            if (!IsRegularDirectory(root)) return null;
 
-            string direct = Path.Combine(root, emailOrDir);
-            if (Directory.Exists(direct)) return direct;
+            string direct = Path.GetFullPath(Path.Combine(root, emailOrDir));
+            if (!string.Equals(Path.GetDirectoryName(direct), root, StringComparison.OrdinalIgnoreCase)) return null;
+            if (Directory.Exists(direct)) return IsRegularDirectory(direct) ? direct : null;
 
-            string safe = Path.Combine(root, SecurityUtil.ToSafeDirName(emailOrDir));
-            if (Directory.Exists(safe)) return safe;
+            string safeLeaf = SecurityUtil.ToSafeDirName(emailOrDir);
+            if (!SecurityUtil.IsSafeAccountIdentifier(safeLeaf)) return null;
+            string safe = Path.GetFullPath(Path.Combine(root, safeLeaf));
+            if (!string.Equals(Path.GetDirectoryName(safe), root, StringComparison.OrdinalIgnoreCase)) return null;
+            if (!string.Equals(direct, safe, StringComparison.OrdinalIgnoreCase) && IsRegularDirectory(safe))
+            {
+                return safe;
+            }
 
             return null;
         }
@@ -418,7 +417,6 @@ namespace AntigravityQuotaApp
 
                 if (!allowDiskSync && _memCache.Count > 0)
                 {
-                    string memActive = _cachedActiveEmail;
                     foreach (KeyValuePair<string, CachedFileKey> kv in _memCache)
                     {
                         CachedFileKey ck = kv.Value;
@@ -428,7 +426,6 @@ namespace AntigravityQuotaApp
                         {
                             DirName = leaf,
                             Email = ck.Email,
-                            IsActive = IsMatchingAccount(ck.Email, leaf, memActive),
                             Snapshot = ck.Snapshot,
                             CachedAtEpochMs = ck.CachedAtEpochMs,
                             CacheAgeSec = ageSec
@@ -437,9 +434,8 @@ namespace AntigravityQuotaApp
                     return result;
                 }
 
-                string activeEmail = GetActiveEmail();
-                string accRoot = AccountsRoot;
-                if (!Directory.Exists(accRoot))
+                string accRoot = Path.GetFullPath(AccountsRoot);
+                if (!IsRegularDirectory(accRoot))
                 {
                     _memCache.Clear();
                     return result;
@@ -454,9 +450,9 @@ namespace AntigravityQuotaApp
 
                 for (int i = 0; i < dirs.Length; i++)
                 {
-                    string d = dirs[i];
+                    string d = Path.GetFullPath(dirs[i]);
                     string dirLeaf = Path.GetFileName(d);
-                    if (!SecurityUtil.IsSafeAccountIdentifier(dirLeaf)) continue;
+                    if (!SecurityUtil.IsSafeAccountIdentifier(dirLeaf) || !IsRegularDirectory(d)) continue;
 
                     string tokFile = Path.Combine(d, "tokens.json");
                     if (!File.Exists(tokFile)) continue;
@@ -497,7 +493,6 @@ namespace AntigravityQuotaApp
                     {
                         DirName = dirLeaf,
                         Email = entry.Email,
-                        IsActive = IsMatchingAccount(entry.Email, dirLeaf, activeEmail),
                         Snapshot = entry.Snapshot,
                         CachedAtEpochMs = entry.CachedAtEpochMs,
                         CacheAgeSec = ageSec
@@ -516,15 +511,6 @@ namespace AntigravityQuotaApp
 
                 return result;
             }
-        }
-
-        private static bool IsMatchingAccount(string email, string dirLeaf, string activeEmail)
-        {
-            if (string.IsNullOrEmpty(activeEmail)) return false;
-            if (string.Equals(email, activeEmail, StringComparison.OrdinalIgnoreCase)) return true;
-            if (string.Equals(dirLeaf, activeEmail, StringComparison.OrdinalIgnoreCase)) return true;
-            string safeActive = SecurityUtil.ToSafeDirName(activeEmail);
-            return string.Equals(dirLeaf, safeActive, StringComparison.OrdinalIgnoreCase);
         }
 
         public const string QuotaCacheSchemaTag = "daily-summary-v2";
@@ -670,13 +656,13 @@ namespace AntigravityQuotaApp
 
         public AccountTokens LoadTokens(string emailOrDir)
         {
-            string dir = ResolveAccountDirPath(emailOrDir);
-            if (dir == null) return null;
-            string tokPath = Path.Combine(dir, "tokens.json");
-            if (!File.Exists(tokPath)) return null;
-
             lock (_sync)
             {
+                string dir = ResolveAccountDirPathUnlocked(emailOrDir);
+                if (dir == null) return null;
+                string tokPath = Path.Combine(dir, "tokens.json");
+                if (!File.Exists(tokPath)) return null;
+
                 JavaScriptSerializer ser = CreateSerializer();
                 Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(tokPath, Encoding.UTF8));
                 if (d == null) return null;
@@ -701,44 +687,57 @@ namespace AntigravityQuotaApp
             }
         }
 
+        private static void WriteTokensUnlocked(string dir, AccountTokens tok)
+        {
+            JavaScriptSerializer ser = CreateSerializer();
+            Dictionary<string, object> dict = new Dictionary<string, object>();
+            dict["accessToken"] = tok.AccessToken ?? "";
+            dict["refreshToken"] = tok.RefreshToken ?? "";
+            dict["expiresAt"] = tok.ExpiresAtMs;
+            if (!string.IsNullOrEmpty(tok.Email)) dict["email"] = tok.Email;
+            if (!string.IsNullOrEmpty(tok.ProjectId)) dict["projectId"] = tok.ProjectId;
+            SecurityUtil.WriteTextAtomic(Path.Combine(dir, "tokens.json"), ser.Serialize(dict), true);
+        }
+
         public void SaveTokens(string emailOrDir, AccountTokens tok)
         {
-            string safeLeaf = SecurityUtil.ToSafeDirName(emailOrDir);
-            if (!SecurityUtil.IsSafeAccountIdentifier(safeLeaf)) return;
-            string dir = ResolveAccountDirPath(emailOrDir) ?? Path.Combine(AccountsRoot, safeLeaf);
-            string tokPath = Path.Combine(dir, "tokens.json");
-
             lock (_sync)
             {
-                JavaScriptSerializer ser = CreateSerializer();
-                Dictionary<string, object> dict = new Dictionary<string, object>();
-                dict["accessToken"] = tok.AccessToken ?? "";
-                dict["refreshToken"] = tok.RefreshToken ?? "";
-                dict["expiresAt"] = tok.ExpiresAtMs;
-                if (!string.IsNullOrEmpty(tok.Email)) dict["email"] = tok.Email;
-                if (!string.IsNullOrEmpty(tok.ProjectId)) dict["projectId"] = tok.ProjectId;
-                SecurityUtil.WriteTextAtomic(tokPath, ser.Serialize(dict), true);
+                string dir = ResolveAccountDirPathUnlocked(emailOrDir);
+                if (dir == null || !Directory.Exists(dir)) return;
+                WriteTokensUnlocked(dir, tok);
             }
         }
 
         public void AddNewAccount(AccountTokens tok, string email)
         {
             if (!SecurityUtil.IsSafeAccountIdentifier(email)) throw new InvalidOperationException("Email không hợp lệ.");
-            SaveTokens(email, tok);
-
-            string dir = ResolveAccountDirPath(email) ?? Path.Combine(AccountsRoot, SecurityUtil.ToSafeDirName(email));
-            string metaPath = Path.Combine(dir, "metadata.json");
-            string nowIso = DateTime.UtcNow.ToString("o");
-            JavaScriptSerializer ser = CreateSerializer();
-            Dictionary<string, object> meta = new Dictionary<string, object>
-            {
-                { "email", email },
-                { "addedAt", nowIso },
-                { "lastUsed", nowIso }
-            };
             lock (_sync)
             {
+                string accRoot = Path.GetFullPath(AccountsRoot);
+                Directory.CreateDirectory(accRoot);
+                if (!IsRegularDirectory(accRoot)) throw new IOException("Thư mục tài khoản không hợp lệ.");
+
+                string dir = ResolveAccountDirPathUnlocked(email);
+                if (dir == null)
+                {
+                    dir = Path.GetFullPath(Path.Combine(accRoot, SecurityUtil.ToSafeDirName(email)));
+                    Directory.CreateDirectory(dir);
+                }
+                if (!IsRegularDirectory(dir)) throw new IOException("Thư mục tài khoản không hợp lệ.");
+
+                WriteTokensUnlocked(dir, tok);
+
+                string metaPath = Path.Combine(dir, "metadata.json");
+                string nowIso = DateTime.UtcNow.ToString("o");
+                JavaScriptSerializer ser = CreateSerializer();
+                Dictionary<string, object> meta = new Dictionary<string, object>
+                {
+                    { "email", email },
+                    { "addedAt", nowIso }
+                };
                 SecurityUtil.WriteTextAtomic(metaPath, ser.Serialize(meta), true);
+
                 CachedFileKey existingCk;
                 if (_memCache.TryGetValue(dir, out existingCk) && existingCk != null)
                 {
@@ -756,7 +755,6 @@ namespace AntigravityQuotaApp
                     };
                 }
             }
-            SwitchActiveAccountAtomic(email);
         }
 
         public Dictionary<string, DateTimeOffset> GetPreviousWeeklyResetMap(string emailOrDir)
@@ -815,14 +813,14 @@ namespace AntigravityQuotaApp
 
         public void SaveQuotaCacheSnapshot(string emailOrDir, Dictionary<string, object> snapshot)
         {
-            string dir = ResolveAccountDirPath(emailOrDir);
-            if (dir == null) return;
-            string cachePath = Path.Combine(dir, "cache.json");
-            string nowIso = DateTime.UtcNow.ToString("o");
-            double nowEpochMs = UtcNowEpochMs();
-
             lock (_sync)
             {
+                string dir = ResolveAccountDirPathUnlocked(emailOrDir);
+                if (dir == null || !File.Exists(Path.Combine(dir, "tokens.json"))) return;
+                string cachePath = Path.Combine(dir, "cache.json");
+                string nowIso = DateTime.UtcNow.ToString("o");
+                double nowEpochMs = UtcNowEpochMs();
+
                 JavaScriptSerializer ser = CreateSerializer();
                 string em = ResolveCanonicalEmailUnlocked(dir, QuotaEvaluator.GetStr(snapshot, "email"), emailOrDir, ref ser);
                 if (snapshot != null)
@@ -1319,6 +1317,21 @@ namespace AntigravityQuotaApp
         [DllImport("kernel32.dll")]
         private static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle handle, uint controlCode,
             IntPtr input, int inputLength, [Out] byte[] output, int outputLength, out int bytesReturned, IntPtr overlapped);
+
+        public async Task<bool> DeleteAccountSerializedAsync(AccountStore store, string emailOrDir)
+        {
+            if (store == null || !SecurityUtil.IsSafeAccountIdentifier(emailOrDir)) return false;
+            SemaphoreSlim accSem = GetAccountLock(emailOrDir);
+            await accSem.WaitAsync();
+            try
+            {
+                return await Task.Run(delegate { return store.DeleteAccount(emailOrDir); });
+            }
+            finally
+            {
+                accSem.Release();
+            }
+        }
 
         public async Task FetchSingleAccountQuotaAsync(AccountStore store, string emailOrDir)
         {
@@ -1879,11 +1892,20 @@ namespace AntigravityQuotaApp
                                 ProjectId = projectId
                             };
 
-                            await Task.Run(delegate
+                            SemaphoreSlim accSem = GetAccountLock(email);
+                            await accSem.WaitAsync(timeoutCts.Token);
+                            try
                             {
-                                timeoutCts.Token.ThrowIfCancellationRequested();
-                                store.AddNewAccount(newTokens, email);
-                            }, timeoutCts.Token);
+                                await Task.Run(delegate
+                                {
+                                    timeoutCts.Token.ThrowIfCancellationRequested();
+                                    store.AddNewAccount(newTokens, email);
+                                }, timeoutCts.Token);
+                            }
+                            finally
+                            {
+                                accSem.Release();
+                            }
                             return email;
                         }
                     }
@@ -2160,7 +2182,6 @@ namespace AntigravityQuotaApp
                     {
                         DirName = st.DirName,
                         RawEmail = st.Email,
-                        IsActive = st.IsActive,
                         Main5h = m5Text,
                         Sub5h = s5Text,
                         Bar5h = 0,
@@ -2175,7 +2196,6 @@ namespace AntigravityQuotaApp
                         StatusRank = 2,
                         IsWeeklyBottleneck = 1,
                         ResetBucket = int.MaxValue,
-                        ActiveRank = st.IsActive ? 0 : 1,
                         CacheAgeSec = st.CacheAgeSec,
                         NeedsResetRefresh = isUncached && !inFailureCooldown,
                         HasRecentError = inFailureCooldown,
@@ -2323,7 +2343,6 @@ namespace AntigravityQuotaApp
                 {
                     DirName = st.DirName,
                     RawEmail = st.Email,
-                    IsActive = st.IsActive,
                     Main5h = main5h,
                     Sub5h = sub5h,
                     Bar5h = bar5h,
@@ -2338,7 +2357,6 @@ namespace AntigravityQuotaApp
                     StatusRank = statusRank,
                     IsWeeklyBottleneck = isWeeklyBottleneck,
                     ResetBucket = resetBucket,
-                    ActiveRank = st.IsActive ? 0 : 1,
                     CacheAgeSec = st.CacheAgeSec,
                     NeedsResetRefresh = anyNeedsPostResetFetch && !inFailureCooldown,
                     HasRecentError = inFailureCooldown,
@@ -2359,8 +2377,6 @@ namespace AntigravityQuotaApp
             {
                 c = a.BindingResetMs.CompareTo(b.BindingResetMs);
                 if (c != 0) return c;
-                c = a.ActiveRank.CompareTo(b.ActiveRank);
-                if (c != 0) return c;
                 return string.Compare(a.RawEmail, b.RawEmail, StringComparison.OrdinalIgnoreCase);
             }
 
@@ -2373,9 +2389,6 @@ namespace AntigravityQuotaApp
             if (c != 0) return c;
 
             c = a.ResetBucket.CompareTo(b.ResetBucket);
-            if (c != 0) return c;
-
-            c = a.ActiveRank.CompareTo(b.ActiveRank);
             if (c != 0) return c;
 
             return string.Compare(a.RawEmail, b.RawEmail, StringComparison.OrdinalIgnoreCase);
@@ -2517,118 +2530,6 @@ namespace AntigravityQuotaApp
                 return includeDate ? local.ToString("dd/MM HH:mm") : local.ToString("HH:mm");
             }
             return "";
-        }
-
-        // F-27: Verify active account live before switching away if its resetTime passed or valid quota cache is stale (>= 300s)
-        public static bool NeedsActivePreSwitchVerification(AccountRowItem active)
-        {
-            if (active == null || active.HasRecentError) return false;
-            if (active.NeedsResetRefresh) return true;
-            return active.EffectivePct >= 0.0 && active.CacheAgeSec >= 300.0;
-        }
-
-        // F-14: Select ordered auto-switch candidates: first healthy verified >threshold, then post-reset NeedsResetRefresh candidates
-        public static List<AccountRowItem> SelectOrderedSwitchCandidates(List<AccountRowItem> sortedRows, AccountRowItem active, int thresholdPct)
-        {
-            List<AccountRowItem> list = new List<AccountRowItem>();
-            if (sortedRows == null) return list;
-
-            // Pass 1: Healthy, non-expired candidates above threshold
-            for (int i = 0; i < sortedRows.Count; i++)
-            {
-                AccountRowItem r = sortedRows[i];
-                if (active != null && string.Equals(r.RawEmail, active.RawEmail, StringComparison.OrdinalIgnoreCase)) continue;
-                if (r.HasRecentError || r.NeedsResetRefresh) continue;
-                if (r.StatusRank > 0 || r.EffectivePct <= thresholdPct) continue;
-                // F-30: Only compare RawEffectiveFraction when active itself is healthy (StatusRank == 0)
-                if (active != null && active.StatusRank == 0 && r.RawEffectiveFraction <= active.RawEffectiveFraction) continue;
-                list.Add(r);
-            }
-
-            // Pass 2: Candidates whose resetTime has passed (NeedsResetRefresh == true) — require live refresh to verify 100% recovery
-            for (int i = 0; i < sortedRows.Count; i++)
-            {
-                AccountRowItem r = sortedRows[i];
-                if (active != null && string.Equals(r.RawEmail, active.RawEmail, StringComparison.OrdinalIgnoreCase)) continue;
-                if (r.HasRecentError || !r.NeedsResetRefresh) continue;
-                list.Add(r);
-            }
-
-            return list;
-        }
-    }
-
-    internal sealed class AdaptiveScheduler
-    {
-        private string _trackedEmail = "";
-        private double _prevPct = -1.0;
-        private DateTimeOffset _prevSampleUtc = DateTimeOffset.MinValue;
-        private double _lastObservedRatePerMin = -1.0;
-
-        public void RecordLiveSample(string activeEmail, double currentPct, DateTimeOffset sampleUtc)
-        {
-            if (string.Equals(_trackedEmail, activeEmail, StringComparison.OrdinalIgnoreCase)
-                && _prevPct >= 0.0
-                && _prevSampleUtc > DateTimeOffset.MinValue)
-            {
-                double mins = (sampleUtc - _prevSampleUtc).TotalMinutes;
-                if (mins >= 0.25)
-                {
-                    double drop = _prevPct - currentPct;
-                    if (Math.Abs(drop) < 0.05)
-                    {
-                        _lastObservedRatePerMin = 0.0;
-                    }
-                    else if (drop > 0.0)
-                    {
-                        _lastObservedRatePerMin = drop / mins;
-                    }
-                    else
-                    {
-                        _lastObservedRatePerMin = -1.0;
-                    }
-                }
-            }
-            else
-            {
-                _lastObservedRatePerMin = -1.0;
-            }
-
-            _trackedEmail = activeEmail ?? "";
-            _prevPct = currentPct;
-            _prevSampleUtc = sampleUtc;
-        }
-
-        public void ResetForAccount(string newEmail)
-        {
-            _trackedEmail = newEmail ?? "";
-            _prevPct = -1.0;
-            _prevSampleUtc = DateTimeOffset.MinValue;
-            _lastObservedRatePerMin = -1.0;
-        }
-
-        public int ComputeNextDelaySeconds(double currentPct, double thresholdPct)
-        {
-            int baseSec = 1200; // >= 60%: 20m
-            if (currentPct < 15.0) baseSec = 120;      // < 15%: 2m
-            else if (currentPct < 30.0) baseSec = 300; // 15-29%: 5m
-            else if (currentPct < 60.0) baseSec = 600; // 30-59%: 10m
-
-            if (_lastObservedRatePerMin == 0.0)
-            {
-                return (currentPct >= 15.0) ? 1800 : 600;
-            }
-
-            if (_lastObservedRatePerMin > 0.0)
-            {
-                double margin = Math.Max(0.0, currentPct - thresholdPct);
-                double estMins = margin / _lastObservedRatePerMin;
-                int predictedSec = (int)Math.Floor(estMins * 60.0 * 0.6);
-                if (predictedSec < 90) predictedSec = 90;
-                if (predictedSec < baseSec) return predictedSec;
-            }
-
-            return baseSec;
         }
     }
 
@@ -2808,14 +2709,17 @@ namespace AntigravityQuotaApp
         private readonly TextBlock _tagText;
         private readonly QuotaCellView _cell5h;
         private readonly QuotaCellView _cellWk;
-        private readonly Button _btnAction;
+        private readonly Button _btnCopy;
+        private readonly Button _btnDelete;
 
         private string _boundEmail;
-        private readonly Action<string> _onSelectClick;
+        private readonly Action<string> _onCopyClick;
+        private readonly Action<string> _onDeleteClick;
 
-        public RowViewHolder(Style buttonStyle, Action<string> onSelectClick)
+        public RowViewHolder(Style buttonStyle, Action<string> onCopyClick, Action<string> onDeleteClick)
         {
-            _onSelectClick = onSelectClick;
+            _onCopyClick = onCopyClick;
+            _onDeleteClick = onDeleteClick;
             RootBorder = new Border
             {
                 BorderBrush = ThemePalette.Brush("#2B2B31"),
@@ -2825,7 +2729,7 @@ namespace AntigravityQuotaApp
 
             Grid g = new Grid();
             _colRank = new ColumnDefinition { Width = new GridLength(44) };
-            _colAction = new ColumnDefinition { Width = new GridLength(132) };
+            _colAction = new ColumnDefinition { Width = new GridLength(156) };
             g.ColumnDefinitions.Add(_colRank);
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.2, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
@@ -2881,23 +2785,58 @@ namespace AntigravityQuotaApp
             Grid.SetColumn(_cellWk.Root, 3);
             g.Children.Add(_cellWk.Root);
 
-            _btnAction = new Button
+            Grid actionGrid = new Grid { VerticalAlignment = VerticalAlignment.Center };
+            actionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            actionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            actionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _btnCopy = new Button
             {
                 Style = buttonStyle,
+                Content = "Copy",
                 Height = 30,
-                Padding = new Thickness(10, 0, 10, 0),
+                Padding = new Thickness(8, 0, 8, 0),
+                Background = ThemePalette.Brush("#2A2A31"),
+                Foreground = ThemePalette.Brush("#D4D4D8"),
                 VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Stretch
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                ToolTip = "Sao chép địa chỉ email"
             };
-            _btnAction.Click += delegate
+            _btnCopy.Click += delegate
             {
-                if (_onSelectClick != null && !string.IsNullOrEmpty(_boundEmail))
+                if (_onCopyClick != null && !string.IsNullOrEmpty(_boundEmail))
                 {
-                    _onSelectClick(_boundEmail);
+                    _onCopyClick(_boundEmail);
                 }
             };
-            Grid.SetColumn(_btnAction, 4);
-            g.Children.Add(_btnAction);
+            Grid.SetColumn(_btnCopy, 0);
+            actionGrid.Children.Add(_btnCopy);
+
+            _btnDelete = new Button
+            {
+                Style = buttonStyle,
+                Content = "Xóa",
+                Height = 30,
+                Padding = new Thickness(8, 0, 8, 0),
+                Background = ThemePalette.Brush("#2B1F22"),
+                BorderBrush = ThemePalette.Brush("#5C3238"),
+                Foreground = ThemePalette.Brush("#F2A6AC"),
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                ToolTip = "Xóa tài khoản này khỏi danh sách"
+            };
+            _btnDelete.Click += delegate
+            {
+                if (_onDeleteClick != null && !string.IsNullOrEmpty(_boundEmail))
+                {
+                    _onDeleteClick(_boundEmail);
+                }
+            };
+            Grid.SetColumn(_btnDelete, 2);
+            actionGrid.Children.Add(_btnDelete);
+
+            Grid.SetColumn(actionGrid, 4);
+            g.Children.Add(actionGrid);
 
             RootBorder.Child = g;
         }
@@ -2905,12 +2844,16 @@ namespace AntigravityQuotaApp
         public void ApplyScale(double scale)
         {
             _colRank.Width = new GridLength(Math.Round(42.0 * scale));
-            _colAction.Width = new GridLength(Math.Round(128.0 * scale));
+            _colAction.Width = new GridLength(Math.Round(156.0 * scale));
             _tbRank.FontSize = Math.Round(15.0 * scale, 1);
             _tbEmail.FontSize = Math.Round(15.5 * scale, 1);
             _tagText.FontSize = Math.Round(11.5 * scale, 1);
-            _btnAction.FontSize = Math.Round(13.0 * scale, 1);
-            _btnAction.Height = Math.Round(30.0 * scale);
+            double btnFs = Math.Round(13.0 * scale, 1);
+            double btnH = Math.Round(30.0 * scale);
+            _btnCopy.FontSize = btnFs;
+            _btnCopy.Height = btnH;
+            _btnDelete.FontSize = btnFs;
+            _btnDelete.Height = btnH;
             _cell5h.ApplyScale(scale);
             _cellWk.ApplyScale(scale);
         }
@@ -2918,7 +2861,7 @@ namespace AntigravityQuotaApp
         public void Bind(AccountRowItem r, int rank, bool isLast)
         {
             _boundEmail = r.RawEmail;
-            RootBorder.Background = ThemePalette.Brush(r.IsActive ? "#27272D" : "#202024");
+            RootBorder.Background = ThemePalette.Brush("#202024");
             RootBorder.BorderThickness = new Thickness(0, 0, 0, isLast ? 0 : 1);
 
             _tbRank.Text = rank.ToString();
@@ -2926,19 +2869,10 @@ namespace AntigravityQuotaApp
             _tbRank.Foreground = ThemePalette.Brush((rank == 1) ? "#F4F4F5" : "#71717A");
 
             _tbEmail.Text = r.RawEmail;
-            _tbEmail.FontWeight = (r.IsActive || rank == 1) ? FontWeights.SemiBold : FontWeights.Normal;
-            _tbEmail.Foreground = ThemePalette.Brush((r.EffectivePct < 10.0 && !r.IsActive) ? "#A1A1AA" : "#E4E4E7");
+            _tbEmail.FontWeight = (rank == 1) ? FontWeights.SemiBold : FontWeights.Normal;
+            _tbEmail.Foreground = ThemePalette.Brush((r.EffectivePct < 10.0) ? "#A1A1AA" : "#E4E4E7");
 
-            if (r.IsActive)
-            {
-                _tagBorder.Visibility = Visibility.Visible;
-                _tagBorder.Background = ThemePalette.Brush("#32323A");
-                _tagBorder.BorderBrush = ThemePalette.Brush("#4B5563");
-                _tagBorder.BorderThickness = new Thickness(1);
-                _tagText.Text = "Đang dùng";
-                _tagText.Foreground = ThemePalette.Brush("#D4D4D8");
-            }
-            else if (rank == 1 && r.StatusRank == 0 && r.EffectivePct >= 30.0)
+            if (rank == 1 && r.StatusRank == 0 && r.EffectivePct >= 30.0)
             {
                 _tagBorder.Visibility = Visibility.Visible;
                 _tagBorder.Background = ThemePalette.Brush("#24302A");
@@ -2953,10 +2887,6 @@ namespace AntigravityQuotaApp
 
             _cell5h.Bind(r.Main5h, r.Sub5h, r.Bar5h, r.Tier5h);
             _cellWk.Bind(r.MainWk, r.SubWk, r.BarWk, r.TierWk);
-
-            _btnAction.Content = r.IsActive ? "Copy email" : "Dùng & Copy";
-            _btnAction.Background = ThemePalette.Brush(r.IsActive ? "#202024" : "#2A2A31");
-            _btnAction.Foreground = ThemePalette.Brush(r.IsActive ? "#A1A1AA" : "#D4D4D8");
         }
     }
 
@@ -2965,13 +2895,10 @@ namespace AntigravityQuotaApp
     // ============================================================================================
     internal sealed class QuotaWindow : Window
     {
-        private static readonly int[] ThresholdCycle = new int[] { 0, 5, 10, 15, 20 };
-
         private readonly string _baseDir;
         private readonly string _prefsPath;
         private readonly AccountStore _store;
         private readonly CloudCodeApiClient _api;
-        private readonly AdaptiveScheduler _scheduler = new AdaptiveScheduler();
         private readonly Style _darkBtnStyle;
 
         private UiPrefs _prefs;
@@ -2980,28 +2907,20 @@ namespace AntigravityQuotaApp
         private readonly Dictionary<string, FetchFailureInfo> _failures = new Dictionary<string, FetchFailureInfo>(StringComparer.OrdinalIgnoreCase);
 
         private int _busyCount;
-        private bool _isSwitching;
-        private bool _isEvaluatingSwitch;
+        private bool _isDeleting;
         private bool _exitRequested;
 
-        private string _manualPinEmail = "";
-        private bool _manualPinArmedForDrop;
-
-        private DateTimeOffset _lastActiveCheckUtc = DateTimeOffset.MinValue;
+        private DateTimeOffset _lastFullCheckUtc = DateTimeOffset.MinValue;
         private DateTimeOffset _nextScheduledCheckUtc = DateTimeOffset.UtcNow.AddMinutes(15);
         private string _silentNote = "";
 
         private CancellationTokenSource _loginCts;
 
         private TextBlock _tbTitle;
-        private Button _btnRefreshActive;
         private Button _btnRefreshAll;
         private Button _btnAddWeb;
         private Button _btnAddCopy;
         private Button _btnCancelLogin;
-        private CheckBox _chkAutoSwitch;
-        private TextBlock _tbAutoLabel;
-        private Button _btnThreshold;
         private TextBlock _tbFontLabel;
         private Button _btnFontDown;
         private TextBlock _txtFontPct;
@@ -3049,8 +2968,6 @@ namespace AntigravityQuotaApp
             BuildLayout();
             InitTrayIcon();
 
-            _chkAutoSwitch.IsChecked = _prefs.autoSwitch;
-            UpdateThresholdButtonText();
             ApplyTypographyScale(_prefs.fontScale, false);
 
             Activated += OnWindowActivated;
@@ -3115,8 +3032,8 @@ namespace AntigravityQuotaApp
                 _trayMenu = new Forms.ContextMenuStrip();
                 Forms.ToolStripMenuItem miOpen = new Forms.ToolStripMenuItem("Mở cửa sổ Quota");
                 miOpen.Click += delegate { Dispatcher.BeginInvoke(new Action(RestoreFromTray)); };
-                Forms.ToolStripMenuItem miCheck = new Forms.ToolStripMenuItem("Kiểm tra acc đang dùng");
-                miCheck.Click += delegate { Dispatcher.BeginInvoke(new Action(delegate { var t = RefreshActiveOnlyAsync(); GC.KeepAlive(t); })); };
+                Forms.ToolStripMenuItem miCheck = new Forms.ToolStripMenuItem("Làm mới tất cả");
+                miCheck.Click += delegate { Dispatcher.BeginInvoke(new Action(delegate { var t = RefreshAllParallelAsync(); GC.KeepAlive(t); })); };
                 Forms.ToolStripMenuItem miExit = new Forms.ToolStripMenuItem("Thoát hẳn");
                 miExit.Click += delegate { Dispatcher.BeginInvoke(new Action(RequestFullExit)); };
 
@@ -3172,34 +3089,6 @@ namespace AntigravityQuotaApp
             WrapPanel prefsWrap = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             DockPanel.SetDock(prefsWrap, Dock.Right);
 
-            _tbAutoLabel = new TextBlock { Text = "Tự đổi ngầm <=", Foreground = ThemePalette.Brush("#D4D4D8") };
-            _chkAutoSwitch = new CheckBox
-            {
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 2, 6, 2),
-                Cursor = Cursors.Hand,
-                Content = _tbAutoLabel
-            };
-            _chkAutoSwitch.Click += async delegate
-            {
-                _prefs.autoSwitch = (_chkAutoSwitch.IsChecked == true);
-                SavePrefs(_prefs);
-                if (_prefs.autoSwitch) await EvaluateSilentAutoSwitchAsync();
-            };
-            prefsWrap.Children.Add(_chkAutoSwitch);
-
-            _btnThreshold = MakeBtn("5%", "#E4E4E7", new Thickness(0, 2, 12, 2));
-            _btnThreshold.MinWidth = 48;
-            _btnThreshold.ToolTip = "Bấm để đổi ngưỡng tự động chuyển tài khoản (0% / 5% / 10% / 15% / 20%)";
-            _btnThreshold.Click += async delegate
-            {
-                CycleThreshold();
-                SavePrefs(_prefs);
-                UpdateNextScheduleFromMemory();
-                await EvaluateSilentAutoSwitchAsync();
-            };
-            prefsWrap.Children.Add(_btnThreshold);
-
             _tbFontLabel = new TextBlock
             {
                 Text = "Chữ:",
@@ -3240,11 +3129,7 @@ namespace AntigravityQuotaApp
             headerArea.Children.Add(titleRow);
 
             WrapPanel actionsWrap = new WrapPanel { Orientation = Orientation.Horizontal };
-            _btnRefreshActive = MakeBtn("Kiểm tra acc đang dùng", "#E4E4E7", new Thickness(0, 2, 7, 2));
-            _btnRefreshActive.Click += async delegate { await RefreshActiveOnlyAsync(); };
-            actionsWrap.Children.Add(_btnRefreshActive);
-
-            _btnRefreshAll = MakeBtn("Làm mới tất cả", "#A1A1AA", new Thickness(0, 2, 7, 2));
+            _btnRefreshAll = MakeBtn("Làm mới tất cả", "#E4E4E7", new Thickness(0, 2, 7, 2));
             _btnRefreshAll.Click += async delegate { await RefreshAllParallelAsync(); };
             actionsWrap.Children.Add(_btnRefreshAll);
 
@@ -3279,7 +3164,7 @@ namespace AntigravityQuotaApp
             };
             Grid headerGrid = new Grid();
             _hdrColRank = new ColumnDefinition { Width = new GridLength(42) };
-            _hdrColAction = new ColumnDefinition { Width = new GridLength(128) };
+            _hdrColAction = new ColumnDefinition { Width = new GridLength(156) };
             headerGrid.ColumnDefinitions.Add(_hdrColRank);
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2.2, GridUnitType.Star) });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.5, GridUnitType.Star) });
@@ -3370,19 +3255,6 @@ namespace AntigravityQuotaApp
             g.Children.Add(tb);
         }
 
-        private void CycleThreshold()
-        {
-            int idx = Array.IndexOf(ThresholdCycle, _prefs.thresholdPct);
-            int nextIdx = (idx < 0 || idx + 1 >= ThresholdCycle.Length) ? 0 : (idx + 1);
-            _prefs.thresholdPct = ThresholdCycle[nextIdx];
-            UpdateThresholdButtonText();
-        }
-
-        private void UpdateThresholdButtonText()
-        {
-            _btnThreshold.Content = _prefs.thresholdPct.ToString() + "%";
-        }
-
         private void ApplyTypographyScale(double scale, bool persist)
         {
             if (scale < 0.85) scale = 0.85;
@@ -3394,7 +3266,7 @@ namespace AntigravityQuotaApp
             double btnFs = Math.Round(13.2 * s, 1);
             double btnH = Math.Round(29.0 * s);
 
-            Button[] topBtns = new Button[] { _btnRefreshActive, _btnRefreshAll, _btnAddWeb, _btnAddCopy, _btnCancelLogin, _btnThreshold, _btnFontDown, _btnFontUp, _btnTray, _btnQuit };
+            Button[] topBtns = new Button[] { _btnRefreshAll, _btnAddWeb, _btnAddCopy, _btnCancelLogin, _btnFontDown, _btnFontUp, _btnTray, _btnQuit };
             for (int i = 0; i < topBtns.Length; i++)
             {
                 topBtns[i].FontSize = btnFs;
@@ -3403,12 +3275,10 @@ namespace AntigravityQuotaApp
             _btnFontDown.Width = Math.Round(28.0 * s);
             _btnFontUp.Width = Math.Round(28.0 * s);
             _txtFontPct.Width = Math.Round(46.0 * s);
-            _btnThreshold.MinWidth = Math.Round(48.0 * s);
 
             _hdrColRank.Width = new GridLength(Math.Round(42.0 * s));
-            _hdrColAction.Width = new GridLength(Math.Round(128.0 * s));
+            _hdrColAction.Width = new GridLength(Math.Round(156.0 * s));
 
-            _tbAutoLabel.FontSize = btnFs;
             _tbFontLabel.FontSize = btnFs;
             _txtFontPct.FontSize = Math.Round(12.8 * s, 1);
             _txtFontPct.Text = ((int)Math.Round(s * 100.0)).ToString() + "%";
@@ -3431,20 +3301,16 @@ namespace AntigravityQuotaApp
 
         private async void OnWindowContentRendered(object sender, EventArgs e)
         {
-            // F-27: Render cached rows first without auto-switching away from stale/post-reset active account
-            await ReloadSnapshotsAndRenderAsync(true, false);
-            _lastActiveCheckUtc = DateTimeOffset.UtcNow;
+            await ReloadSnapshotsAndRenderAsync(true);
+            _lastFullCheckUtc = DateTimeOffset.UtcNow;
+            _nextScheduledCheckUtc = _lastFullCheckUtc.AddMinutes(15);
             _bgTimer.Start();
 
             List<string> startupTargets = new List<string>();
             for (int i = 0; i < _currentRows.Count; i++)
             {
                 AccountRowItem r = _currentRows[i];
-                if (double.IsPositiveInfinity(r.CacheAgeSec))
-                {
-                    startupTargets.Add(r.RawEmail);
-                }
-                else if (r.IsActive && (r.CacheAgeSec >= 180.0 || r.NeedsResetRefresh))
+                if (double.IsPositiveInfinity(r.CacheAgeSec) || r.CacheAgeSec >= 300.0 || r.NeedsResetRefresh)
                 {
                     startupTargets.Add(r.RawEmail);
                 }
@@ -3452,12 +3318,11 @@ namespace AntigravityQuotaApp
 
             if (startupTargets.Count > 0)
             {
-                await FetchSpecificAccountsAsync(startupTargets, true);
+                await FetchSpecificAccountsAsync(startupTargets);
             }
             else
             {
-                UpdateNextScheduleFromMemory();
-                await EvaluateSilentAutoSwitchAsync();
+                UpdateFooterText();
             }
         }
 
@@ -3465,18 +3330,23 @@ namespace AntigravityQuotaApp
         {
             try
             {
-                if (_busyCount > 0 || _lastActiveCheckUtc == DateTimeOffset.MinValue) return;
-                // F-18: Sync disk metadata first in case CLI/external updated config.json or cache.json
-                await ReloadSnapshotsAndRenderAsync(true, false);
+                if (_busyCount > 0 || _lastFullCheckUtc == DateTimeOffset.MinValue) return;
+                await ReloadSnapshotsAndRenderAsync(true);
 
-                if ((DateTimeOffset.UtcNow - _lastActiveCheckUtc).TotalMinutes >= 5.0)
+                if ((DateTimeOffset.UtcNow - _lastFullCheckUtc).TotalMinutes >= 5.0)
                 {
-                    AccountRowItem active = FindActiveRow();
-                    // F-28: Respect 300s failure cooldown (and 900s interval on locked/empty accounts) on window activation
-                    double minAge = (active != null && active.EffectivePct < 0.0) ? 900.0 : 300.0;
-                    if (active != null && !active.HasRecentError && (active.CacheAgeSec >= minAge || active.NeedsResetRefresh))
+                    List<string> staleTargets = new List<string>();
+                    for (int i = 0; i < _currentRows.Count; i++)
                     {
-                        await RefreshActiveOnlyAsync();
+                        AccountRowItem r = _currentRows[i];
+                        if (!r.HasRecentError && (r.CacheAgeSec >= 300.0 || r.NeedsResetRefresh))
+                        {
+                            staleTargets.Add(r.RawEmail);
+                        }
+                    }
+                    if (staleTargets.Count > 0)
+                    {
+                        await FetchSpecificAccountsAsync(staleTargets);
                     }
                 }
             }
@@ -3489,7 +3359,7 @@ namespace AntigravityQuotaApp
             {
                 if (e.Key == Key.F5)
                 {
-                    var t = RefreshActiveOnlyAsync();
+                    var t = RefreshAllParallelAsync();
                     GC.KeepAlive(t);
                     e.Handled = true;
                 }
@@ -3561,23 +3431,26 @@ namespace AntigravityQuotaApp
                 if (_busyCount > 0) return;
 
                 // Zero-I/O memory tick to recompute countdowns & detect expired resetTime
-                await ReloadSnapshotsAndRenderAsync(false, false);
+                await ReloadSnapshotsAndRenderAsync(false);
 
-                AccountRowItem active = FindActiveRow();
-                DateTimeOffset now = DateTimeOffset.UtcNow;
+                List<string> dueReset = new List<string>();
+                for (int i = 0; i < _currentRows.Count; i++)
+                {
+                    AccountRowItem r = _currentRows[i];
+                    if (r.NeedsResetRefresh && !r.HasRecentError)
+                    {
+                        dueReset.Add(r.RawEmail);
+                    }
+                }
 
-                // F-14: Immediately verify active account when its resetTime passes (don't wait 30m!)
-                if (active != null && active.NeedsResetRefresh && !active.HasRecentError)
+                if (dueReset.Count > 0)
                 {
-                    await RefreshActiveOnlyAsync();
+                    await FetchSpecificAccountsAsync(dueReset);
                 }
-                else if (now >= _nextScheduledCheckUtc && (active == null || !active.HasRecentError))
+                else if (DateTimeOffset.UtcNow >= _nextScheduledCheckUtc)
                 {
-                    await RefreshActiveOnlyAsync();
-                }
-                else
-                {
-                    await EvaluateSilentAutoSwitchAsync();
+                    _nextScheduledCheckUtc = DateTimeOffset.UtcNow.AddMinutes(15);
+                    await RefreshAllParallelAsync();
                 }
             }
             catch { }
@@ -3587,24 +3460,8 @@ namespace AntigravityQuotaApp
         {
             _busyCount = Math.Max(0, _busyCount + (delta ? 1 : -1));
             bool idle = (_busyCount == 0);
-            _btnRefreshActive.IsEnabled = idle;
             _btnRefreshAll.IsEnabled = idle;
             UpdateFooterText();
-        }
-
-        private async Task RefreshActiveOnlyAsync()
-        {
-            if (_busyCount > 0) return;
-            AccountRowItem active = FindActiveRow();
-            string target = (active != null) ? active.RawEmail : null;
-            if (string.IsNullOrEmpty(target) && _currentRows.Count > 0)
-            {
-                target = _currentRows[0].RawEmail;
-            }
-            if (!string.IsNullOrEmpty(target))
-            {
-                await FetchSpecificAccountsAsync(new string[] { target }, true);
-            }
         }
 
         private async Task RefreshAllParallelAsync()
@@ -3619,7 +3476,13 @@ namespace AntigravityQuotaApp
                 for (int i = 0; i < snaps.Count; i++) all.Add(snaps[i].Email);
                 if (all.Count > 0)
                 {
-                    await FetchSpecificAccountsCoreAsync(all, true);
+                    await FetchSpecificAccountsCoreAsync(all);
+                }
+                else
+                {
+                    _lastFullCheckUtc = DateTimeOffset.UtcNow;
+                    _nextScheduledCheckUtc = _lastFullCheckUtc.AddMinutes(15);
+                    await ReloadSnapshotsAndRenderAsync(true);
                 }
             }
             finally
@@ -3628,13 +3491,13 @@ namespace AntigravityQuotaApp
             }
         }
 
-        private async Task FetchSpecificAccountsAsync(IList<string> emails, bool evaluateSwitchAfter)
+        private async Task FetchSpecificAccountsAsync(IList<string> emails)
         {
             if (emails == null || emails.Count == 0) return;
             SetBusy(true);
             try
             {
-                await FetchSpecificAccountsCoreAsync(emails, evaluateSwitchAfter);
+                await FetchSpecificAccountsCoreAsync(emails);
             }
             finally
             {
@@ -3642,7 +3505,7 @@ namespace AntigravityQuotaApp
             }
         }
 
-        private async Task FetchSpecificAccountsCoreAsync(IList<string> emails, bool evaluateSwitchAfter)
+        private async Task FetchSpecificAccountsCoreAsync(IList<string> emails)
         {
             using (SemaphoreSlim sem = new SemaphoreSlim(6))
             {
@@ -3683,217 +3546,66 @@ namespace AntigravityQuotaApp
                 await Task.WhenAll(tasks.ToArray());
             }
 
-            await ReloadSnapshotsAndRenderAsync(true, false);
-
-            // F-15: Match ONLY current activeRow (RawEmail or DirName) in emails
-            AccountRowItem activeRow = FindActiveRow();
-            if (activeRow != null)
-            {
-                bool activeWasFetched = false;
-                for (int i = 0; i < emails.Count; i++)
-                {
-                    if (string.Equals(emails[i], activeRow.RawEmail, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(emails[i], activeRow.DirName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        activeWasFetched = true;
-                        break;
-                    }
-                }
-
-                if (activeWasFetched && !activeRow.HasRecentError)
-                {
-                    DateTimeOffset now = DateTimeOffset.UtcNow;
-                    _lastActiveCheckUtc = now;
-                    if (activeRow.EffectivePct >= 0)
-                    {
-                        _scheduler.RecordLiveSample(activeRow.RawEmail, activeRow.EffectivePct, now);
-
-                        if (string.Equals(_manualPinEmail, activeRow.RawEmail, StringComparison.OrdinalIgnoreCase)
-                            && activeRow.EffectivePct > _prefs.thresholdPct)
-                        {
-                            _manualPinArmedForDrop = true;
-                        }
-                    }
-                }
-            }
-
-            UpdateNextScheduleFromMemory();
-            if (evaluateSwitchAfter)
-            {
-                await EvaluateSilentAutoSwitchAsync();
-            }
+            _lastFullCheckUtc = DateTimeOffset.UtcNow;
+            _nextScheduledCheckUtc = _lastFullCheckUtc.AddMinutes(15);
+            await ReloadSnapshotsAndRenderAsync(true);
         }
 
-        private async void OnUserRowSelectClick(string targetEmail)
+        private void OnUserRowCopyClick(string targetEmail)
         {
             if (string.IsNullOrWhiteSpace(targetEmail)) return;
-
-            AccountRowItem clickedRow = FindRowByEmail(targetEmail);
-            // F-32: Clicking 'Copy email' on already-active row copies immediately without disk/scheduler/network churn
-            if (clickedRow != null && clickedRow.IsActive)
-            {
-                TrySetClipboardNonBlocking(clickedRow.RawEmail);
-                _silentNote = "Đã copy email lúc " + DateTime.Now.ToString("HH:mm");
-                UpdateFooterText();
-                return;
-            }
-
-            if (_isSwitching) return;
-            bool needPostSwitchFetch = false;
-            _isSwitching = true;
-            try
-            {
-                bool ok = await Task.Run(delegate { return _store.SwitchActiveAccountAtomic(targetEmail); });
-                if (!ok)
-                {
-                    _silentNote = "Không thể lưu cấu hình chuyển tài khoản";
-                    UpdateFooterText();
-                    return;
-                }
-
-                TrySetClipboardNonBlocking(targetEmail);
-
-                _manualPinEmail = targetEmail;
-                _manualPinArmedForDrop = (clickedRow != null && clickedRow.StatusRank == 0 && clickedRow.EffectivePct > _prefs.thresholdPct);
-
-                _scheduler.ResetForAccount(targetEmail);
-                _silentNote = "Đã chọn & copy email lúc " + DateTime.Now.ToString("HH:mm");
-
-                await ReloadSnapshotsAndRenderAsync(true, false);
-                UpdateNextScheduleFromMemory();
-
-                AccountRowItem switchedRow = FindRowByEmail(targetEmail) ?? clickedRow;
-                needPostSwitchFetch = (switchedRow == null)
-                    || (!switchedRow.HasRecentError && (double.IsPositiveInfinity(switchedRow.CacheAgeSec) || switchedRow.CacheAgeSec >= 180.0 || switchedRow.NeedsResetRefresh));
-            }
-            finally
-            {
-                // F-32: Release _isSwitching right after ~5ms atomic config switch + UI render, before optional network fetch
-                _isSwitching = false;
-            }
-
-            if (needPostSwitchFetch)
-            {
-                try
-                {
-                    await FetchSpecificAccountsAsync(new string[] { targetEmail }, false);
-                }
-                catch { }
-            }
-        }
-
-        // F-14 & F-15: Re-entrancy guarded auto-switch with post-reset candidate recovery & post-await state re-validation
-        private async Task EvaluateSilentAutoSwitchAsync()
-        {
-            if (!_prefs.autoSwitch || _isSwitching || _isEvaluatingSwitch) return;
-            if (_currentRows == null || _currentRows.Count < 2) return;
-
-            _isEvaluatingSwitch = true;
-            try
-            {
-                if (!IsCurrentActiveEligibleForAutoSwitch()) return;
-
-                AccountRowItem initialActive = FindActiveRow();
-                List<AccountRowItem> candidates = QuotaEvaluator.SelectOrderedSwitchCandidates(_currentRows, initialActive, _prefs.thresholdPct);
-                if (candidates.Count == 0) return;
-
-                // F-27: Refresh stale/post-reset active account once before abandoning it for another candidate
-                if (QuotaEvaluator.NeedsActivePreSwitchVerification(initialActive))
-                {
-                    await FetchSpecificAccountsAsync(new string[] { initialActive.RawEmail }, false);
-                    if (!_prefs.autoSwitch || _isSwitching || !IsCurrentActiveEligibleForAutoSwitch())
-                    {
-                        return;
-                    }
-                    initialActive = FindActiveRow();
-                    candidates = QuotaEvaluator.SelectOrderedSwitchCandidates(_currentRows, initialActive, _prefs.thresholdPct);
-                }
-
-                for (int i = 0; i < candidates.Count; i++)
-                {
-                    AccountRowItem candidate = candidates[i];
-
-                    if (candidate.CacheAgeSec > 900.0 || candidate.NeedsResetRefresh)
-                    {
-                        await FetchSpecificAccountsAsync(new string[] { candidate.RawEmail }, false);
-
-                        // F-15: Re-validate user didn't turn off autoSwitch or manually switch while awaiting network!
-                        if (!_prefs.autoSwitch || _isSwitching || !IsCurrentActiveEligibleForAutoSwitch())
-                        {
-                            return;
-                        }
-                    }
-
-                    AccountRowItem nowActive = FindActiveRow();
-                    AccountRowItem verified = FindRowByEmail(candidate.RawEmail);
-                    if (verified == null || verified.StatusRank > 0 || verified.HasRecentError) continue;
-                    if (verified.EffectivePct <= _prefs.thresholdPct) continue;
-                    if (nowActive != null && string.Equals(verified.RawEmail, nowActive.RawEmail, StringComparison.OrdinalIgnoreCase)) return;
-                    // F-30: Only require higher RawEffectiveFraction when nowActive itself is healthy (StatusRank == 0)
-                    if (nowActive != null && nowActive.StatusRank == 0 && verified.RawEffectiveFraction <= nowActive.RawEffectiveFraction) continue;
-
-                    _isSwitching = true;
-                    try
-                    {
-                        bool ok = await Task.Run(delegate { return _store.SwitchActiveAccountAtomic(verified.RawEmail); });
-                        if (ok)
-                        {
-                            _manualPinEmail = "";
-                            _manualPinArmedForDrop = false;
-                            _scheduler.ResetForAccount(verified.RawEmail);
-                            _silentNote = "Đã tự đổi ngầm lúc " + DateTime.Now.ToString("HH:mm");
-                            await ReloadSnapshotsAndRenderAsync(true, false);
-                            UpdateNextScheduleFromMemory();
-                        }
-                    }
-                    finally
-                    {
-                        _isSwitching = false;
-                    }
-                    return;
-                }
-            }
-            finally
-            {
-                _isEvaluatingSwitch = false;
-            }
-        }
-
-        private bool IsCurrentActiveEligibleForAutoSwitch()
-        {
-            AccountRowItem active = FindActiveRow();
-            if (active == null) return true;
-            if (string.Equals(_manualPinEmail, active.RawEmail, StringComparison.OrdinalIgnoreCase) && !_manualPinArmedForDrop)
-            {
-                return false;
-            }
-            return (active.StatusRank > 0) || (active.EffectivePct <= _prefs.thresholdPct);
-        }
-
-        private void UpdateNextScheduleFromMemory()
-        {
-            AccountRowItem active = FindActiveRow();
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            int cooldownSec = (int)QuotaEvaluator.FailureCooldownSeconds;
-            if (active == null || active.EffectivePct < 0)
-            {
-                int fallbackSec = (active != null && active.HasRecentError) ? cooldownSec : 900;
-                _nextScheduledCheckUtc = now.AddSeconds(fallbackSec);
-            }
-            else
-            {
-                int sec = _scheduler.ComputeNextDelaySeconds(active.EffectivePct, _prefs.thresholdPct);
-                // F-28: Never schedule automatic retry shorter than 300s failure cooldown
-                if (active.HasRecentError && sec < cooldownSec)
-                {
-                    sec = cooldownSec;
-                }
-                _nextScheduledCheckUtc = now.AddSeconds(sec);
-            }
+            TrySetClipboardNonBlocking(targetEmail);
+            _silentNote = "Đã copy email: " + targetEmail + " lúc " + DateTime.Now.ToString("HH:mm");
             UpdateFooterText();
         }
 
-        private async Task ReloadSnapshotsAndRenderAsync(bool syncDisk, bool evaluateSwitch)
+        private async void OnUserRowDeleteClick(string targetEmail)
+        {
+            if (_isDeleting || string.IsNullOrWhiteSpace(targetEmail)) return;
+
+            MessageBoxResult confirm = MessageBox.Show(
+                this,
+                "Bạn có chắc muốn xóa tài khoản \"" + targetEmail + "\" khỏi danh sách quản lý quota?",
+                "Xác nhận xóa tài khoản",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No
+            );
+            if (confirm != MessageBoxResult.Yes) return;
+
+            _isDeleting = true;
+            SetBusy(true);
+            try
+            {
+                bool ok = await _api.DeleteAccountSerializedAsync(_store, targetEmail);
+                if (ok)
+                {
+                    lock (_failures)
+                    {
+                        _failures.Remove(targetEmail);
+                        _failures.Remove(SecurityUtil.ToSafeDirName(targetEmail));
+                    }
+                    _silentNote = "Đã xóa tài khoản " + targetEmail;
+                }
+                else
+                {
+                    _silentNote = "Không tìm thấy tài khoản " + targetEmail;
+                }
+                await ReloadSnapshotsAndRenderAsync(true);
+            }
+            catch (Exception ex)
+            {
+                _silentNote = "Lỗi xóa tài khoản: " + SecurityUtil.RedactSensitive(ex.Message);
+                UpdateFooterText();
+            }
+            finally
+            {
+                _isDeleting = false;
+                SetBusy(false);
+            }
+        }
+
+        private async Task ReloadSnapshotsAndRenderAsync(bool syncDisk)
         {
             List<AccountRowItem> sorted = await Task.Run(delegate
             {
@@ -3909,11 +3621,6 @@ namespace AntigravityQuotaApp
             _currentRows = sorted;
             RenderRowsDiff(_currentRows);
             UpdateFooterText();
-
-            if (evaluateSwitch)
-            {
-                await EvaluateSilentAutoSwitchAsync();
-            }
         }
 
         private void RenderRowsDiff(List<AccountRowItem> rows)
@@ -3933,7 +3640,7 @@ namespace AntigravityQuotaApp
 
             while (_rowPool.Count < count)
             {
-                RowViewHolder holder = new RowViewHolder(_darkBtnStyle, OnUserRowSelectClick);
+                RowViewHolder holder = new RowViewHolder(_darkBtnStyle, OnUserRowCopyClick, OnUserRowDeleteClick);
                 holder.ApplyScale(_prefs.fontScale);
                 _rowPool.Add(holder);
                 _rowsPanel.Children.Add(holder.RootBorder);
@@ -3955,47 +3662,30 @@ namespace AntigravityQuotaApp
             }
         }
 
-        private AccountRowItem FindActiveRow()
-        {
-            for (int i = 0; i < _currentRows.Count; i++)
-            {
-                if (_currentRows[i].IsActive) return _currentRows[i];
-            }
-            return null;
-        }
-
-        private AccountRowItem FindRowByEmail(string email)
-        {
-            for (int i = 0; i < _currentRows.Count; i++)
-            {
-                if (string.Equals(_currentRows[i].RawEmail, email, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(_currentRows[i].DirName, email, StringComparison.OrdinalIgnoreCase))
-                {
-                    return _currentRows[i];
-                }
-            }
-            return null;
-        }
-
         private void UpdateFooterText()
         {
-            AccountRowItem active = FindActiveRow();
             List<string> leftParts = new List<string>();
-            if (active != null)
+            if (_currentRows != null && _currentRows.Count > 0)
             {
-                leftParts.Add("Đang dùng: " + active.RawEmail + " (5h: " + active.Main5h + " • Tuần: " + active.MainWk + ")");
+                AccountRowItem top = _currentRows[0];
+                leftParts.Add("Ưu tiên #1: " + top.RawEmail + " (5h: " + top.Main5h + " • Tuần: " + top.MainWk + ")");
                 if (_trayIcon != null)
                 {
-                    string tip = "Quota • " + active.RawEmail + " (" + active.Main5h + "/" + active.MainWk + ")";
+                    string tip = "Quota • #1 " + top.RawEmail + " (" + top.Main5h + "/" + top.MainWk + ")";
                     if (tip.Length > 63) tip = tip.Substring(0, char.IsHighSurrogate(tip[62]) ? 62 : 63);
                     try { _trayIcon.Text = tip; } catch { }
                 }
             }
+            else if (_trayIcon != null)
+            {
+                try { _trayIcon.Text = "Antigravity Gemini Quota"; } catch { }
+            }
+
             if (!string.IsNullOrEmpty(_silentNote))
             {
                 leftParts.Add(_silentNote);
             }
-            _txtStatusLeft.Text = (leftParts.Count > 0) ? string.Join("   •   ", leftParts.ToArray()) : "Sẵn sàng";
+            _txtStatusLeft.Text = (leftParts.Count > 0) ? string.Join("   •   ", leftParts.ToArray()) : "Chưa có tài khoản nào";
 
             if (_busyCount > 0)
             {
@@ -4004,7 +3694,7 @@ namespace AntigravityQuotaApp
             else
             {
                 int minsWait = Math.Max(1, (int)Math.Round((_nextScheduledCheckUtc - DateTimeOffset.UtcNow).TotalMinutes));
-                _txtStatusRight.Text = "Kiểm tra tiếp sau ~" + minsWait.ToString() + " phút (1 acc đang dùng)";
+                _txtStatusRight.Text = "Tự làm mới sau ~" + minsWait.ToString() + " phút";
             }
         }
 
@@ -4052,22 +3742,13 @@ namespace AntigravityQuotaApp
                     _failures.Remove(SecurityUtil.ToSafeDirName(cleanEmail));
                 }
 
-                _manualPinEmail = cleanEmail;
-                _manualPinArmedForDrop = false;
-                _scheduler.ResetForAccount(cleanEmail);
                 if (_loginCts == null) _silentNote = "Đã thêm tài khoản mới";
-                await ReloadSnapshotsAndRenderAsync(true, false);
+                await ReloadSnapshotsAndRenderAsync(true);
 
                 if (!string.IsNullOrEmpty(cleanEmail))
                 {
-                    await FetchSpecificAccountsAsync(new string[] { cleanEmail }, false);
-                    AccountRowItem addedRow = FindRowByEmail(cleanEmail);
-                    if (string.Equals(_manualPinEmail, cleanEmail, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _manualPinArmedForDrop = (addedRow != null && addedRow.StatusRank == 0 && addedRow.EffectivePct > _prefs.thresholdPct);
-                    }
+                    await FetchSpecificAccountsAsync(new string[] { cleanEmail });
                 }
-                UpdateNextScheduleFromMemory();
             }
             catch (OperationCanceledException)
             {
@@ -4149,15 +3830,6 @@ namespace AntigravityQuotaApp
                             double fs = Convert.ToDouble(d["fontScale"], CultureInfo.InvariantCulture);
                             if (fs >= 0.85 && fs <= 1.55) p.fontScale = Math.Round(fs, 2);
                         }
-                        if (d.ContainsKey("autoSwitch") && d["autoSwitch"] != null)
-                        {
-                            p.autoSwitch = Convert.ToBoolean(d["autoSwitch"]);
-                        }
-                        if (d.ContainsKey("thresholdPct") && d["thresholdPct"] != null)
-                        {
-                            int th = Convert.ToInt32(d["thresholdPct"]);
-                            if (Array.IndexOf(ThresholdCycle, th) >= 0) p.thresholdPct = th;
-                        }
                     }
                 }
             }
@@ -4171,9 +3843,7 @@ namespace AntigravityQuotaApp
             {
                 string json = AccountStore.CreateSerializer().Serialize(new Dictionary<string, object>
                 {
-                    { "fontScale", p.fontScale },
-                    { "autoSwitch", p.autoSwitch },
-                    { "thresholdPct", p.thresholdPct }
+                    { "fontScale", p.fontScale }
                 });
                 SecurityUtil.WriteTextAtomic(_prefsPath, json, false);
             }
@@ -4231,7 +3901,8 @@ namespace AntigravityQuotaApp
             for (int i = 0; i < initial.Count; i++)
             {
                 if (double.IsPositiveInfinity(initial[i].CacheAgeSec)
-                    || (initial[i].IsActive && (initial[i].CacheAgeSec >= 180.0 || initial[i].NeedsResetRefresh)))
+                    || initial[i].CacheAgeSec >= 180.0
+                    || initial[i].NeedsResetRefresh)
                 {
                     toFetch.Add(initial[i].RawEmail);
                 }
@@ -4261,7 +3932,7 @@ namespace AntigravityQuotaApp
             for (int i = 0; i < rows.Count; i++)
             {
                 AccountRowItem r = rows[i];
-                string em = r.IsActive ? (r.RawEmail + " *") : r.RawEmail;
+                string em = r.RawEmail;
                 if (em.Length > 30) em = em.Substring(0, 29) + "~";
                 string c5 = r.Main5h + " (" + r.Sub5h + ")";
                 string cw = r.MainWk + " (" + r.SubWk + ")";
@@ -4329,18 +4000,7 @@ namespace AntigravityQuotaApp
                     MakeModel("gemini-3-flash", "Gemini 3 Flash", 0.05, false, nowUtc.AddMinutes(-1.0).ToString("o"), false, true)
                 });
 
-                // 1. Benchmark atomic switch latency + '+' alias matching (F-18, F-21)
-                Stopwatch swSwitch = Stopwatch.StartNew();
-                for (int i = 0; i < 10; i++)
-                {
-                    Assert(store.SwitchActiveAccountAtomic("pro+alias@example.com"), "Atomic switch failed");
-                }
-                swSwitch.Stop();
-                double avgSwitchMs = swSwitch.Elapsed.TotalMilliseconds / 10.0;
-                log.AppendLine(string.Format(CultureInfo.InvariantCulture, "BENCH_ATOMIC_SWITCH_MS={0:0.000}", avgSwitchMs));
-                Assert(avgSwitchMs < 50.0, "Switch latency ceiling exceeded: " + avgSwitchMs.ToString());
-
-                // 2. Clock-independent snapshot & tick evaluation (F-21)
+                // 1. Clock-independent snapshot & tick evaluation (F-21)
                 List<AccountStateSnapshot> snapsDisk = store.GetSnapshotsFast(true, fixedNowMs);
                 Assert(snapsDisk.Count == 7, "Expected 7 mock accounts");
 
@@ -4358,16 +4018,15 @@ namespace AntigravityQuotaApp
                 List<AccountRowItem> autoCheckRows = QuotaEvaluator.EvaluateAndSort(store.GetSnapshotsFast(true, fixedNowMs), null, nowUtc);
                 Assert(!FindRow(autoCheckRows, "auto_ignore@example.com").NeedsResetRefresh, "F-23 expired autocomplete triggered NeedsResetRefresh");
 
-                // F-24 assertion: AddNewAccount immediately visible as IsActive in GetSnapshotsFast(false) without disk resync!
+                // F-24 assertion: AddNewAccount immediately visible in GetSnapshotsFast(false) without disk resync!
                 store.AddNewAccount(new AccountTokens { AccessToken = "m", RefreshToken = "m", ExpiresAtMs = AccountStore.UtcNowEpochMs() + 60000L, Email = "brandnew@example.com" }, "brandnew@example.com");
                 List<AccountStateSnapshot> memAfterAdd = store.GetSnapshotsFast(false, fixedNowMs);
-                bool foundNewActive = false;
+                bool foundNew = false;
                 for (int i = 0; i < memAfterAdd.Count; i++)
                 {
-                    if (memAfterAdd[i].Email == "brandnew@example.com" && memAfterAdd[i].IsActive) foundNewActive = true;
+                    if (memAfterAdd[i].Email == "brandnew@example.com") foundNew = true;
                 }
-                Assert(foundNewActive, "F-24 AddNewAccount missing from in-memory cache");
-                Assert(store.SwitchActiveAccountAtomic("pro+alias@example.com"), "Restore pro+alias active failed");
+                Assert(foundNew, "F-24 AddNewAccount missing from in-memory cache");
 
                 Stopwatch swMemTick = Stopwatch.StartNew();
                 List<AccountRowItem> rows = null;
@@ -4381,17 +4040,14 @@ namespace AntigravityQuotaApp
                 log.AppendLine(string.Format(CultureInfo.InvariantCulture, "BENCH_MEM_TICK_MS={0:0.000}", avgMemMs));
                 Assert(avgMemMs < 5.0, "Memory tick ceiling exceeded");
 
-                // Assert '+' alias matched as active & Rank #1 (F-18)
-                Assert(rows[0].RawEmail == "pro+alias@example.com" && rows[0].IsActive && Math.Abs(rows[0].CacheAgeSec - 120.0) < 1.0, "Rank #1 / '+' alias / clock-independent CacheAgeSec failed");
+                // Assert '+' alias matched as Rank #1 (F-18)
+                Assert(rows[0].RawEmail == "pro+alias@example.com" && Math.Abs(rows[0].CacheAgeSec - 120.0) < 1.0, "Rank #1 / '+' alias / clock-independent CacheAgeSec failed");
 
-                // Assert F-04/F-14: post_reset_zero has StatusRank=1, NeedsResetRefresh=true, and IS selected as switch candidate when active is depleted!
+                // Assert F-04/F-14: post_reset_zero has StatusRank=1 and NeedsResetRefresh=true
                 AccountRowItem postResetRow = FindRow(rows, "post_reset_zero@example.com");
                 Assert(postResetRow.StatusRank == 1 && postResetRow.NeedsResetRefresh, "F-14 post_reset_zero state mismatch");
 
                 AccountRowItem exhActive = FindRow(rows, "exh_5h_4h@example.com");
-                List<AccountRowItem> onlyDepletedAndPostReset = new List<AccountRowItem> { exhActive, postResetRow };
-                List<AccountRowItem> recoveryCands = QuotaEvaluator.SelectOrderedSwitchCandidates(onlyDepletedAndPostReset, exhActive, 5);
-                Assert(recoveryCands.Count == 1 && recoveryCands[0].RawEmail == "post_reset_zero@example.com", "F-14 post-reset candidate not selected for recovery!");
 
                 // Assert F-04 <6h weekly lockout classification
                 AccountRowItem wkRow = FindRow(rows, "wkfinal@example.com");
@@ -4404,23 +4060,14 @@ namespace AntigravityQuotaApp
                 Assert(exhActive.StatusRank == 1, "F-18 Proto3 omitted 0% not marked exhausted");
                 Assert(IndexOfRow(rows, "exh_wk_20m@example.com") < IndexOfRow(rows, "exh_5h_4h@example.com"), "F-05 exhausted sort order wrong");
 
-                // Assert F-27 pre-switch active verification gate
-                Assert(!QuotaEvaluator.NeedsActivePreSwitchVerification(rows[0]), "F-27 fresh active (<300s) flagged for pre-switch refresh");
-                Assert(QuotaEvaluator.NeedsActivePreSwitchVerification(postResetRow), "F-27 post-reset active not flagged for pre-switch refresh");
-                Assert(QuotaEvaluator.NeedsActivePreSwitchVerification(exhActive), "F-27 stale (>=300s) active not flagged for pre-switch refresh");
-
-                // Assert F-02, F-28 & F-30 failure cooldown demotes broken #1 at 299s, allows healthy failover despite stale 100% cache, and expires cleanly at 301s
+                // Assert F-02, F-28 failure cooldown demotes broken #1 at 299s and expires cleanly at 301s
                 Dictionary<string, FetchFailureInfo> fails = new Dictionary<string, FetchFailureInfo>(StringComparer.OrdinalIgnoreCase);
                 fails["pro+alias@example.com"] = new FetchFailureInfo { FailedAtUtc = nowUtc.AddSeconds(-299), Reason = "HTTP 500" };
                 List<AccountRowItem> rowsWithFail = QuotaEvaluator.EvaluateAndSort(snapsDisk, fails, nowUtc);
                 AccountRowItem failRow299 = FindRow(rowsWithFail, "pro+alias@example.com");
                 Assert(rowsWithFail[0].RawEmail != "pro+alias@example.com"
                     && failRow299.StatusRank == 2
-                    && failRow299.HasRecentError
-                    && !QuotaEvaluator.NeedsActivePreSwitchVerification(failRow299), "F-02/F-28 299s failure cooldown not enforced");
-
-                List<AccountRowItem> errFailoverCands = QuotaEvaluator.SelectOrderedSwitchCandidates(rowsWithFail, failRow299, 5);
-                Assert(errFailoverCands.Count >= 1 && errFailoverCands[0].StatusRank == 0 && errFailoverCands[0].RawEmail == "wkfinal@example.com", "F-30 broken 100% active blocked healthy failover");
+                    && failRow299.HasRecentError, "F-02/F-28 299s failure cooldown not enforced");
 
                 fails["pro+alias@example.com"] = new FetchFailureInfo { FailedAtUtc = nowUtc.AddSeconds(-301), Reason = "HTTP 500" };
                 List<AccountRowItem> rowsAfterCooldown = QuotaEvaluator.EvaluateAndSort(snapsDisk, fails, nowUtc);
@@ -4465,11 +4112,11 @@ namespace AntigravityQuotaApp
                     }
                 };
                 Dictionary<string, object> summarySnap = CloudCodeApiClient.BuildSnapshotFromQuotaSummary(mockSummaryResp, "summary_test@example.com");
-                store.SaveTokens("summary_test@example.com", new AccountTokens { AccessToken = "m", RefreshToken = "m", ExpiresAtMs = AccountStore.UtcNowEpochMs() + 60000L, Email = "summary_test@example.com", ProjectId = "p" });
+                store.AddNewAccount(new AccountTokens { AccessToken = "m", RefreshToken = "m", ExpiresAtMs = AccountStore.UtcNowEpochMs() + 60000L, Email = "summary_test@example.com", ProjectId = "p" }, "summary_test@example.com");
                 store.SaveQuotaCacheSnapshot("summary_test@example.com", summarySnap);
 
                 // Also test persisted 403 VALIDATION_REQUIRED snapshot & legacy pre-v2 cache invalidation
-                store.SaveTokens("val_locked@example.com", new AccountTokens { AccessToken = "m", RefreshToken = "m", ExpiresAtMs = AccountStore.UtcNowEpochMs() + 60000L, Email = "val_locked@example.com", ProjectId = "p" });
+                store.AddNewAccount(new AccountTokens { AccessToken = "m", RefreshToken = "m", ExpiresAtMs = AccountStore.UtcNowEpochMs() + 60000L, Email = "val_locked@example.com", ProjectId = "p" }, "val_locked@example.com");
                 store.SaveQuotaCacheSnapshot("val_locked@example.com", new Dictionary<string, object>
                 {
                     { "timestamp", nowUtc.ToString("o") },
@@ -4484,8 +4131,7 @@ namespace AntigravityQuotaApp
                 AccountRowItem sumRow = FindRow(v2CheckRows, "summary_test@example.com");
                 Assert(sumRow.Main5h == "74.3%" && sumRow.MainWk == "56.7%" && sumRow.EffectivePct == 56.7 && sumRow.StatusRank == 0, "Summary 5h/weekly bucket evaluation mismatch");
                 AccountRowItem valRow = FindRow(v2CheckRows, "val_locked@example.com");
-                Assert(valRow.Main5h == "Cần xác minh" && valRow.StatusRank == 2 && !valRow.NeedsResetRefresh && !QuotaEvaluator.NeedsActivePreSwitchVerification(valRow), "403 VALIDATION_REQUIRED row state mismatch");
-                Assert(!store.SwitchActiveAccountAtomic("nonexistent_ghost@example.com"), "SwitchActiveAccountAtomic allowed missing account");
+                Assert(valRow.Main5h == "Cần xác minh" && valRow.StatusRank == 2 && !valRow.NeedsResetRefresh, "403 VALIDATION_REQUIRED row state mismatch");
 
                 // Assert F-31 canonical '+' email preserved when legacy tokens.json omits 'email' and metadata.json holds 'legacy+plus@example.com'
                 string legacyDir = Path.Combine(tempDir, "accounts", "legacy_plus@example.com");
@@ -4502,6 +4148,33 @@ namespace AntigravityQuotaApp
                     if (afterLegacySave[i].Email == "legacy+plus@example.com") foundLegacyCanonical = true;
                 }
                 Assert(foundLegacyCanonical, "F-31 SaveQuotaCacheSnapshot/GetSnapshotsFast lost '+' email");
+
+                // Assert safe account deletion, '+' alias cleanup, legacy config cleanup, traversal rejection & resurrection guard
+                SecurityUtil.WriteTextAtomic(store.GlobalConfigPath, "{\"activeAccount\":\"legacy+plus@example.com\",\"version\":\"2.0\"}", false);
+                CloudCodeApiClient deleteApi = new CloudCodeApiClient();
+                bool deletedLegacy = deleteApi.DeleteAccountSerializedAsync(store, "legacy+plus@example.com").GetAwaiter().GetResult();
+                Assert(deletedLegacy && !Directory.Exists(legacyDir), "DeleteAccountSerializedAsync failed to remove '+' alias account");
+                List<AccountStateSnapshot> afterDeleteMem = store.GetSnapshotsFast(false, fixedNowMs);
+                List<AccountStateSnapshot> afterDeleteDisk = store.GetSnapshotsFast(true, fixedNowMs);
+                for (int i = 0; i < afterDeleteMem.Count; i++) Assert(afterDeleteMem[i].Email != "legacy+plus@example.com", "Deleted account remained in memory cache");
+                for (int i = 0; i < afterDeleteDisk.Count; i++) Assert(afterDeleteDisk[i].Email != "legacy+plus@example.com", "Deleted account remained on disk");
+                Dictionary<string, object> cfgAfterDelete = AccountStore.CreateSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(store.GlobalConfigPath, Encoding.UTF8));
+                Assert(cfgAfterDelete != null && !cfgAfterDelete.ContainsKey("activeAccount"), "Deleted legacy activeAccount was not cleared from config.json");
+
+                // Resurrection guard: late cache or token write must not recreate deleted directory
+                store.SaveQuotaCacheSnapshot("legacy+plus@example.com", summarySnap);
+                store.SaveTokens("legacy+plus@example.com", new AccountTokens { AccessToken = "x", RefreshToken = "y", ExpiresAtMs = 9999999999999L });
+                Assert(!Directory.Exists(legacyDir), "Resurrection guard failed: late write recreated deleted account dir");
+
+                // Invalid / missing delete inputs rejected
+                Assert(!store.DeleteAccount("nonexistent_ghost@example.com"), "DeleteAccount allowed missing account");
+                Assert(!store.DeleteAccount("../outside"), "DeleteAccount allowed path traversal");
+                Assert(!store.DeleteAccount(".."), "DeleteAccount allowed parent segment");
+                Assert(!store.DeleteAccount("bad."), "DeleteAccount allowed trailing dot");
+
+                // Delete normal account added via AddNewAccount
+                string brandNewDir = store.ResolveAccountDirPath("brandnew@example.com");
+                Assert(brandNewDir != null && store.DeleteAccount("brandnew@example.com") && !Directory.Exists(brandNewDir), "DeleteAccount failed for normal account");
 
                 // Assert F-16 & F-26 OAuth loopback cancellation tears down listener promptly without store mutation
                 int countBeforeCancelTest = store.GetSnapshotsFast(true, fixedNowMs).Count;
@@ -4537,12 +4210,6 @@ namespace AntigravityQuotaApp
                     Environment.SetEnvironmentVariable("ANTIGRAVITY_OAUTH_CLIENT_SECRET", prevEnvSec);
                 }
 
-                // Assert F-05 AdaptiveScheduler drain-rate preservation
-                AdaptiveScheduler sched = new AdaptiveScheduler();
-                sched.RecordLiveSample("pro+alias@example.com", 50.0, nowUtc);
-                sched.RecordLiveSample("pro+alias@example.com", 40.0, nowUtc.AddMinutes(2.0));
-                Assert(sched.ComputeNextDelaySeconds(40.0, 5.0) == 252 && sched.ComputeNextDelaySeconds(40.0, 10.0) == 216, "F-05 drain rate wiped");
-
                 // Assert F-19 comprehensive secret redaction (Bearer, ya29.c.b0 dots, camelCase)
                 string rawSecretSample = "Authorization: Bearer ya29.c.b0Aaekm1K_secret accessToken\":\"tok_abc\" refreshToken=1//0g_ref.123 GOCSPX-sec_99 https://accounts.google.com/o/oauth2?code=secretcode";
                 string redacted = SecurityUtil.RedactSensitive(rawSecretSample);
@@ -4558,7 +4225,7 @@ namespace AntigravityQuotaApp
                 List<RowViewHolder> holders = new List<RowViewHolder>();
                 for (int i = 0; i < rows.Count; i++)
                 {
-                    RowViewHolder h = new RowViewHolder(darkStyle, null);
+                    RowViewHolder h = new RowViewHolder(darkStyle, null, null);
                     h.ApplyScale(1.0);
                     h.Bind(rows[i], i + 1, i == rows.Count - 1);
                     holders.Add(h);
@@ -4579,7 +4246,6 @@ namespace AntigravityQuotaApp
                 if (runLiveReadOnlyBench)
                 {
                     AccountStore liveStore = new AccountStore(null);
-                    string origActive = liveStore.GetActiveEmail();
                     List<AccountStateSnapshot> liveSnaps = liveStore.GetSnapshotsFast(true);
                     if (liveSnaps.Count > 0)
                     {
@@ -4610,9 +4276,6 @@ namespace AntigravityQuotaApp
                         }).GetAwaiter().GetResult();
                         swAll.Stop();
                         log.AppendLine(string.Format(CultureInfo.InvariantCulture, "BENCH_LIVE_ALL_{0}ACC_PARALLEL_MS={1}", liveSnaps.Count, swAll.ElapsedMilliseconds));
-
-                        string afterActive = liveStore.GetActiveEmail();
-                        Assert(string.Equals(origActive, afterActive, StringComparison.OrdinalIgnoreCase), "F-01 config.json activeAccount mutated!");
                     }
                 }
 
@@ -4654,7 +4317,7 @@ namespace AntigravityQuotaApp
                 Email = email,
                 ProjectId = "mock-proj"
             };
-            store.SaveTokens(email, tok);
+            store.AddNewAccount(tok, email);
 
             string dir = store.ResolveAccountDirPath(email);
             Dictionary<string, object> snap = new Dictionary<string, object>

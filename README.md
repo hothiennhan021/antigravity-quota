@@ -12,7 +12,7 @@ A Windows desktop and system tray app for tracking Gemini quotas across Google A
 
 ### Cách 1 — Tải bản Portable chạy ngay (Khuyên dùng)
 
-1. Tải `AntigravityQuota-v1.0.0-win-x64.zip` từ [Releases][releases].
+1. Tải `AntigravityQuota-v1.1.0-win-x64.zip` từ [Releases][releases].
 2. Giải nén ZIP và chạy `AntigravityQuota.exe`. Nếu chỉ muốn tải một tệp, chọn `AntigravityQuota.exe` trực tiếp trong bản phát hành.
 
 Bản portable hỗ trợ Windows 10/11 x64 với .NET Framework 4.8 trở lên trong dòng 4.x. Bạn có thể chạy ngay mà không cần cài .NET SDK hay Visual Studio.
@@ -21,7 +21,7 @@ Bản portable hỗ trợ Windows 10/11 x64 với .NET Framework 4.8 trở lên 
 
 ```powershell
 Get-FileHash -Algorithm SHA256 .\AntigravityQuota.exe
-Get-FileHash -Algorithm SHA256 .\AntigravityQuota-v1.0.0-win-x64.zip
+Get-FileHash -Algorithm SHA256 .\AntigravityQuota-v1.1.0-win-x64.zip
 ```
 
 Đối chiếu giá trị `Hash` của từng tệp với dòng có cùng tên trong `SHA256SUMS.txt`. Chữ hoa và chữ thường trong mã băm được xem là như nhau.
@@ -78,9 +78,9 @@ Thoát hẳn ứng dụng rồi mở lại sau khi thay đổi cấu hình OAuth
 
 ## Tính năng
 
-- Theo dõi hạn mức Gemini theo chu kỳ 5 giờ và 1 tuần, xem thời gian đặt lại và sắp xếp tài khoản theo mức ưu tiên.
-- Tự chuyển tài khoản trong nền theo ngưỡng `0% / 5% / 10% / 15% / 20%`, có cơ chế ghim để bảo vệ tài khoản được chọn thủ công.
-- Thêm nhiều tài khoản bằng cách mở trình duyệt hoặc sao chép liên kết đăng nhập.
+- Theo dõi hạn mức Gemini theo chu kỳ 5 giờ và 1 tuần, xem thời gian đặt lại và tự động làm mới định kỳ trong nền.
+- Xếp hạng tài khoản tự động theo hạn mức khả dụng (nhãn `Ưu tiên` cho tài khoản tốt nhất) và nút `Copy` sao chép nhanh email với 1 cú nhấp.
+- Quản lý danh sách tài khoản trực tiếp trên giao diện: thêm nhiều tài khoản qua trình duyệt hoặc sao chép liên kết OAuth, và nút `Xóa` (kèm hộp thoại xác nhận an toàn) để gỡ nhanh tài khoản thêm nhầm hoặc không còn sử dụng.
 - Thu nhỏ xuống khay hệ thống. Khi mở ứng dụng lần nữa, giao tiếp giữa các tiến trình sẽ gọi cửa sổ đang chạy lên.
 - Điều chỉnh cỡ chữ từ 85% đến 155%.
 - In bảng hạn mức ra console bằng `--no-pause` và chạy bộ tự kiểm tra cô lập bằng `--self-test`.
@@ -90,7 +90,7 @@ Thoát hẳn ứng dụng rồi mở lại sau khi thay đổi cấu hình OAuth
 
 | Phím | Thao tác |
 | --- | --- |
-| `F5` | Làm mới hạn mức của tài khoản đang dùng. |
+| `F5` | Làm mới hạn mức của tất cả tài khoản. |
 | `Ctrl` + `+` / `-` | Tăng hoặc giảm cỡ chữ. |
 | `Esc` | Hủy lượt đăng nhập đang diễn ra. Nếu không đăng nhập, ẩn cửa sổ. |
 
