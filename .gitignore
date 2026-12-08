@@ -1,0 +1,12 @@
+.ai-workflow/
+dist/
+AntigravityQuota.exe
+quota-ui-prefs.json
+oauth-client.json
+*tokens*.json
+*.pem
+*.key
+.env*
+*.tmp*
+*.log
+*.pdb

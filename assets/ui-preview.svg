@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="560" viewBox="0 0 1040 560"
+     role="img" aria-labelledby="preview-title preview-desc">
+  <title id="preview-title">Giao diện Antigravity Gemini Quota</title>
+  <desc id="preview-desc">Minh họa giao diện tối với bốn tài khoản mẫu, tài khoản đang dùng, hạn mức Gemini theo chu kỳ 5 giờ và 1 tuần, cùng thời gian đặt lại.</desc>
+  <style>
+    text { font-family: "Segoe UI", sans-serif; fill: #F4F4F5; font-size: 14px; }
+    .card { fill: #202024; stroke: #2E2E34; }
+    .button { fill: #2A2A30; stroke: #41414A; }
+    .primary { fill: #303B59; stroke: #536A99; }
+    .title { font-size: 25px; font-weight: 700; }
+    .strong { font-weight: 600; }
+    .muted { fill: #B9B9C4; }
+    .small { font-size: 12px; }
+    .center { text-anchor: middle; }
+    .track { fill: #393941; }
+    .green { fill: #6CBF91; }
+    .amber { fill: #D8AA62; }
+    .red { fill: #DC777D; }
+  </style>
+  <rect width="1040" height="560" fill="#18181B"/>
+
+  <rect x="24.5" y="24.5" width="991" height="62" rx="12" class="card"/>
+  <text x="44" y="64" class="title">Gemini Quota</text>
+  <g aria-label="☑ Tự đổi ngầm &lt;=">
+    <rect x="294.5" y="49.5" width="10" height="10" rx="2" fill="none" stroke="#6CBF91"/>
+    <path d="m297 54 2 2 4-4" fill="none" stroke="#6CBF91" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="310" y="60">Tự đổi ngầm &lt;=</text>
+  </g>
+  <rect x="426.5" y="40.5" width="52" height="30" rx="6" class="button"/>
+  <text x="452" y="60" class="strong center">5%</text>
+  <text x="513" y="60" class="muted">Chữ:</text>
+  <rect x="554.5" y="40.5" width="32" height="30" rx="6" class="button"/>
+  <text x="570" y="60" class="center">−</text>
+  <rect x="593.5" y="40.5" width="58" height="30" rx="6" class="button"/>
+  <text x="622" y="60" class="center">100%</text>
+  <rect x="658.5" y="40.5" width="32" height="30" rx="6" class="button"/>
+  <text x="674" y="60" class="center">+</text>
+  <rect x="791.5" y="40.5" width="116" height="30" rx="6" class="button"/>
+  <text x="849" y="60" class="center">Ẩn xuống khay</text>
+  <rect x="917.5" y="40.5" width="78" height="30" rx="6" class="button"/>
+  <text x="956" y="60" class="center">Thoát</text>
+
+  <rect x="24.5" y="100.5" width="991" height="52" rx="10" class="card"/>
+  <rect x="40.5" y="110.5" width="183" height="32" rx="6" class="button"/>
+  <text x="132" y="131" class="strong center">Kiểm tra acc đang dùng</text>
+  <rect x="234.5" y="110.5" width="134" height="32" rx="6" class="button"/>
+  <text x="302" y="131" class="center">Làm mới tất cả</text>
+  <rect x="379.5" y="110.5" width="110" height="32" rx="6" class="primary"/>
+  <text x="434" y="131" class="strong center">+ Thêm acc</text>
+  <rect x="500.5" y="110.5" width="151" height="32" rx="6" class="button"/>
+  <text x="576" y="131" class="center">Copy link thêm acc</text>
+
+  <rect x="24.5" y="166.5" width="991" height="341" rx="12" class="card"/>
+  <text x="54" y="192" class="muted strong center">#</text>
+  <text x="82" y="192" class="muted strong">Tài khoản (ưu tiên từ cao xuống thấp)</text>
+  <text x="445" y="192" class="muted strong">Gemini 5 giờ</text>
+  <text x="655" y="192" class="muted strong">Gemini 1 tuần</text>
+  <text x="921" y="192" class="muted strong center">Thao tác</text>
+
+  <rect x="33" y="205" width="974" height="70" rx="7" fill="#27272D"/>
+  <path d="M42 281.5h956M42 355.5h956M42 429.5h956" stroke="#2E2E34"/>
+
+  <g transform="translate(0 205)">
+    <text x="54" y="40" class="muted center">1</text>
+    <text x="82" y="40" class="strong">dev.primary@example.com</text>
+    <rect x="283.5" y="24.5" width="94" height="24" rx="12" fill="#233B31" stroke="#405A4D"/>
+    <text x="330" y="41" class="green small strong center">ĐANG DÙNG</text>
+    <text x="445" y="21" class="green strong">86%</text>
+    <rect x="445" y="29" width="150" height="6" rx="3" class="track"/>
+    <rect x="445" y="29" width="129" height="6" rx="3" class="green"/>
+    <text x="445" y="54" class="muted small">Đặt lại sau 2g 14p</text>
+    <text x="655" y="21" class="green strong">72%</text>
+    <rect x="655" y="29" width="150" height="6" rx="3" class="track"/>
+    <rect x="655" y="29" width="108" height="6" rx="3" class="green"/>
+    <text x="655" y="54" class="muted small">Đặt lại sau 3n 8g</text>
+    <rect x="859.5" y="20.5" width="123" height="30" rx="6" class="button"/>
+    <text x="921" y="40" class="center">Copy email</text>
+  </g>
+
+  <g transform="translate(0 279)">
+    <text x="54" y="40" class="muted center">2</text>
+    <text x="82" y="40" class="strong">studio.backup@example.com</text>
+    <text x="445" y="21" class="green strong">64%</text>
+    <rect x="445" y="29" width="150" height="6" rx="3" class="track"/>
+    <rect x="445" y="29" width="96" height="6" rx="3" class="green"/>
+    <text x="445" y="54" class="muted small">Đặt lại sau 3g 05p</text>
+    <text x="655" y="21" class="amber strong">48%</text>
+    <rect x="655" y="29" width="150" height="6" rx="3" class="track"/>
+    <rect x="655" y="29" width="72" height="6" rx="3" class="amber"/>
+    <text x="655" y="54" class="muted small">Đặt lại sau 4n 2g</text>
+    <rect x="859.5" y="20.5" width="123" height="30" rx="6" class="button"/>
+    <text x="921" y="40" class="center">Dùng acc này</text>
+  </g>
+
+  <g transform="translate(0 353)">
+    <text x="54" y="40" class="muted center">3</text>
+    <text x="82" y="40" class="strong">research.lab@example.com</text>
+    <text x="445" y="21" class="amber strong">27%</text>
+    <rect x="445" y="29" width="150" height="6" rx="3" class="track"/>
+    <rect x="445" y="29" width="40.5" height="6" rx="3" class="amber"/>
+    <text x="445" y="54" class="muted small">Đặt lại sau 58p</text>
+    <text x="655" y="21" class="red strong">12%</text>
+    <rect x="655" y="29" width="150" height="6" rx="3" class="track"/>
+    <rect x="655" y="29" width="18" height="6" rx="3" class="red"/>
+    <text x="655" y="54" class="muted small">Đặt lại sau 1n 6g</text>
+    <rect x="859.5" y="20.5" width="123" height="30" rx="6" class="button"/>
+    <text x="921" y="40" class="center">Dùng acc này</text>
+  </g>
+
+  <g transform="translate(0 427)">
+    <text x="54" y="40" class="muted center">4</text>
+    <text x="82" y="40" class="strong">archive.team@example.com</text>
+    <text x="445" y="21" class="red strong">0%</text>
+    <rect x="445" y="29" width="150" height="6" rx="3" class="track"/>
+    <text x="445" y="54" class="muted small">Đặt lại sau 32p</text>
+    <text x="655" y="21" class="red strong">8%</text>
+    <rect x="655" y="29" width="150" height="6" rx="3" class="track"/>
+    <rect x="655" y="29" width="12" height="6" rx="3" class="red"/>
+    <text x="655" y="54" class="muted small">Đặt lại sau 2n 4g</text>
+    <rect x="859.5" y="20.5" width="123" height="30" rx="6" class="button"/>
+    <text x="921" y="40" class="center">Dùng acc này</text>
+  </g>
+
+  <text x="24" y="533" class="muted small">Tự kiểm tra: đang bật</text>
+  <text x="1016" y="533" text-anchor="end" class="muted small">Cache: cập nhật 42 giây trước</text>
+</svg>

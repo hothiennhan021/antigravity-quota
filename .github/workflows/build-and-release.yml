@@ -1,0 +1,80 @@
+name: Build & Self-Test CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build, self-test, and package
+        id: package
+        shell: powershell
+        run: |
+          $version = '1.0.0'
+          if ($env:GITHUB_REF.StartsWith('refs/tags/v', [StringComparison]::Ordinal)) {
+              $version = $env:GITHUB_REF_NAME -creplace '\Av', ''
+              if ($version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+                  throw 'Release tag must be vX.Y.Z.'
+              }
+          }
+
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\package-release.ps1 -Version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $outputs = "dist\AntigravityQuota-v$version-win-x64.zip", 'dist\AntigravityQuota.exe', 'dist\SHA256SUMS.txt'
+          foreach ($path in $outputs) {
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                  throw "Missing release output: $path"
+              }
+          }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "version=$version" + [char]10, [Text.UTF8Encoding]::new($false))
+
+      - name: Upload tested release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntigravityQuota-v${{ steps.package.outputs.version }}-win-x64
+          if-no-files-found: error
+          path: |
+            dist/AntigravityQuota-v${{ steps.package.outputs.version }}-win-x64.zip
+            dist/AntigravityQuota.exe
+            dist/SHA256SUMS.txt
+
+  release:
+    runs-on: windows-latest
+    needs: build
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    permissions:
+      contents: write
+    steps:
+      - name: Download tested release files
+        uses: actions/download-artifact@v4
+        with:
+          name: AntigravityQuota-v${{ needs.build.outputs.version }}-win-x64
+          path: dist
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+          files: |
+            dist/AntigravityQuota-v${{ needs.build.outputs.version }}-win-x64.zip
+            dist/AntigravityQuota.exe
+            dist/SHA256SUMS.txt
